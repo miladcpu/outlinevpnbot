@@ -73,7 +73,7 @@ async function toggleQr(n){const box=n.closest(".lk").querySelector(".qr");if(bo
 function setTab(t){$("#tabs").innerHTML=TABS.map(([k,n])=>`<button data-go="${k}" class="${k===t?"on":""}">${n}</button>`).join("");tg.BackButton.hide();$("#backbar").hidden=true;backTo=null}
 let backTo=null;
 function sub(to="home"){backTo=to;$("#backbar").hidden=false;tg.BackButton.show();tg.BackButton.offClick(sub.h);sub.h=()=>go(to);tg.BackButton.onClick(sub.h)}
-function adminhub(){const o=me.role==="owner";view.innerHTML=`<h2>پنل مدیریت</h2>`+[["admin",o?"مشتری‌ها و کیف پول":"مشتری‌های من"],["admcfg","اکانت‌ها و مصرف"],["adduser","افزودن مشتری"],["admimport",o?"وارد کردن اکانت‌های قدیمی":"اکانت‌های اختصاص‌یافته به من"],...(o?[["adminnote","اطلاعیه برای مشتری‌ها"],["admins","مدیریت ادمین‌ها"]]:[]),["admlog",o?"فعالیت ادمین‌ها":"فعالیت من"]].map(([k,n])=>`<button class="plan" data-go="${k}"><span class="gb">${n}</span><b>‹</b></button>`).join("")}
+function adminhub(){const o=me.role==="owner";view.innerHTML=`<h2>پنل مدیریت</h2>`+[["admin",o?"مشتری‌ها و کیف پول":"مشتری‌های من"],["admcfg","اکانت‌ها و مصرف"],["adduser","افزودن مشتری"],["admimport",o?"وارد کردن اکانت‌های قدیمی":"اکانت‌های اختصاص‌یافته به من"],...(o?[["admservers","سرورها"],["admprices","قیمت‌ها"],["adminnote","اطلاعیه برای مشتری‌ها"],["admins","مدیریت ادمین‌ها"]]:[]),["admlog",o?"فعالیت ادمین‌ها":"فعالیت من"]].map(([k,n])=>`<button class="plan" data-go="${k}"><span class="gb">${n}</span><b>‹</b></button>`).join("")}
 const admCard=c=>`<article class="cfg"><header><b dir="ltr">${esc(c.name)}</b><span class="muted">${esc(c.user||c.user_id||"")}</span></header>
  <div class="meter ${c.pct>=90?"hot":""}"><i style="width:${Math.min(100,c.pct||0)}%"></i></div>
  <div class="mt"><span>${c.used_gb==null?"مصرف نامشخص":`مصرف‌شده ${c.used_gb} از ${c.gb} گیگ`}</span><b>${c.left_gb==null?"":c.left_gb+" گیگ باقی‌مانده"}</b></div>
@@ -102,6 +102,24 @@ async function admlog(){const r=await api("/api/admin/activity");
  view.innerHTML=`<h2>${me.role==="owner"?"فعالیت ادمین‌ها":"فعالیت من"}</h2><p class="muted">اکانت‌های واردشده و عملیات هر ادمین.</p>`+r.admins.map(a=>`<button class="plan" data-af="${a.id}"><span><b>${esc(a.name)}</b><br><small class="muted">${a.imports} اکانت وارد کرده | ${a.actions} عملیات</small></span><b>‹</b></button>`).join("")}
 async function admfeed(id){sub("admlog");view.innerHTML=`<p class="muted">در حال بارگذاری…</p>`;
  try{const r=await api("/api/admin/activity?admin="+id);view.innerHTML=`<h2>${esc(r.admin)}</h2>`+(r.items.length?r.items.map(x=>`<div class="lg"><span><b>${esc(x.action)}</b>${x.user?` | ${esc(x.user)}`:""}<br><small class="muted">${esc(x.detail)}</small></span><small class="muted" dir="ltr">${esc(x.when)}</small></div>`).join(""):`<p class="muted">هنوز عملیاتی ثبت نشده.</p>`)}catch(e){view.textContent="خطا: "+e.message}}
+async function admservers(){const r=await api("/api/admin/servers");
+ view.innerHTML=`<h2>سرورها</h2><p class="muted">لینک همه‌ی سرورهای فعال داخل هر کانفیگ نمایش داده می‌شود. با افزودن یا غیرفعال کردن سرور، به مشتری‌ها اطلاع داده می‌شود.</p>`
+ +r.servers.map(s=>`<div class="plan"><span><b dir="ltr">${esc(s.host)}</b><br><small class="muted">سرور ${s.id}</small></span><span class="chip ${s.active?"ok":"bad"}">${s.active?"فعال":"غیرفعال"}</span><b data-srv="${s.id}:${s.active?0:1}" style="color:var(${s.active?"--bad":"--pt"})">${s.active?"غیرفعال":"فعال‌سازی"}</b></div>`).join("")
+ +`<label>افزودن سرور جدید (دامنه)</label><input id="nsrv" dir="ltr" placeholder="ir5.example.com"><button class="btn" id="addsrv">افزودن و اطلاع‌رسانی به مشتری‌ها</button>`}
+function toggleServer(v){const[id,active]=v.split(":").map(Number);
+ tg.showConfirm(active?"این سرور دوباره فعال شود و به مشتری‌ها اطلاع داده شود؟":"این سرور غیرفعال شود؟ لینکش از همه‌ی کانفیگ‌ها حذف می‌شود و به مشتری‌ها اطلاع داده می‌شود.",async ok=>{if(!ok)return;
+  try{await api("/api/admin/servers/toggle",{method:"POST",body:JSON.stringify({id,active})});toast("انجام شد؛ اطلاع‌رسانی شروع شد");admservers()}catch(e){tg.showAlert(e.message)}})}
+function addServer(force){const host=$("#nsrv").value.trim();if(!host){tg.showAlert("دامنه‌ی سرور را وارد کن");return}
+ tg.showConfirm(force?"با وجود هشدار، سرور اضافه شود؟":`سرور ${host} اضافه شود و لینکش به همه‌ی کانفیگ‌ها اضافه و به مشتری‌ها اطلاع داده شود؟`,async ok=>{if(!ok)return;
+  try{await api("/api/admin/servers",{method:"POST",body:JSON.stringify({host,force:!!force})});toast("سرور اضافه شد؛ اطلاع‌رسانی شروع شد");admservers()}
+  catch(e){if(e.status===409&&!force){tg.showAlert(e.message);setTimeout(()=>addServer(true),400)}else tg.showAlert(e.message)}})}
+let pr=null;
+async function admprices(){pr=await api("/api/admin/prices");drawPrices()}
+function readPrices(){pr.plans=pr.plans.map((_,i)=>({gb:$("#pg"+i).value,price:$("#pp"+i).value}));pr.addons=$("#pad").value;pr.addon_price_per_gb=$("#pgb").value}
+function drawPrices(){view.innerHTML=`<h2>قیمت‌ها</h2><p class="muted">تغییر قیمت فقط روی خریدهای بعدی اثر دارد؛ اکانت‌های فعلی عوض نمی‌شوند.</p><h3>پلن‌ها (حجم گیگ | قیمت تومان)</h3>`
+ +pr.plans.map((p,i)=>`<div class="srch" style="margin-top:8px"><input id="pg${i}" inputmode="numeric" value="${esc(p.gb)}" placeholder="گیگ"><input id="pp${i}" inputmode="numeric" value="${esc(p.price)}" placeholder="قیمت"><button class="btn bad" data-prdel="${i}">حذف</button></div>`).join("")
+ +`<button class="plan" data-pradd="1"><span class="gb">افزودن پلن</span><b>+</b></button><h3>افزایش حجم</h3><label>حجم‌ها (گیگ، با کاما)</label><input id="pad" dir="ltr" value="${esc(Array.isArray(pr.addons)?pr.addons.join(","):pr.addons)}"><label>قیمت هر گیگ (تومان)</label><input id="pgb" inputmode="numeric" value="${esc(pr.addon_price_per_gb)}"><button class="btn" id="prsave">ذخیره‌ی قیمت‌ها</button>`}
+async function savePrices(){readPrices();try{await api("/api/admin/prices",{method:"POST",body:JSON.stringify({plans:pr.plans,addons:pr.addons,addon_price_per_gb:pr.addon_price_per_gb})});toast("قیمت‌ها ذخیره شد");admprices()}catch(e){tg.showAlert(e.message)}}
 let cq="",coff=0;
 async function admcfg(){coff=0;view.innerHTML=`<h2>اکانت‌ها و مصرف</h2><div class="srch"><input id="cq" placeholder="نام، یوزرنیم یا آیدی مشتری" value="${esc(cq)}"><button class="btn" id="csr">جستجو</button></div><div id="clist"></div><button class="btn" id="cmore" hidden>نمایش بیشتر</button>`;
  $("#csr").onclick=()=>{cq=$("#cq").value.trim();coff=0;$("#clist").innerHTML="";loadCfgs()};$("#cq").onkeydown=e=>{if(e.key==="Enter")$("#csr").click()};$("#cmore").onclick=loadCfgs;await loadCfgs()}
@@ -141,7 +159,7 @@ function gate(){const s=me.status;
  if(s==="new"){view.innerHTML=`<h2>درخواست عضویت</h2><p class="muted">برای خرید و شارژ، اول باید عضویتت تایید شود. یک پیام کوتاه برای ادمین بنویس (مثلا اینکه چه کسی معرفی کرده).</p><textarea id="note" rows="3" maxlength="500"></textarea><button class="btn" id="reg">ارسال درخواست</button>`;
   $("#reg").onclick=async()=>{try{await api("/api/register",{method:"POST",body:JSON.stringify({note:$("#note").value})});me.status="pending";gate()}catch(e){tg.showAlert(e.message)}}}
  else view.innerHTML=s==="pending"?`<h2>در انتظار تایید</h2><p class="muted">درخواستت برای ادمین ارسال شده. بعد از بررسی در ربات خبرت می‌کنیم.</p>`:`<h2>صلاحیت تایید نشد</h2><p class="muted">برای پیگیری از تب پشتیبانی استفاده کن.</p>`}
-async function go(t){setTab(t);const f={home,buy,configs,apps,support,topup,admin,adminhub,admcfg,admins,adminnote,admimport,adduser,admlog}[t];const S={topup:"home",admin:"adminhub",admcfg:"adminhub",admins:"adminhub",adminnote:"adminhub",admimport:"adminhub",adduser:"adminhub",admlog:"adminhub",adminhub:"home"};if(S[t])sub(S[t]);
+async function go(t){setTab(t);const f={home,buy,configs,apps,support,topup,admin,adminhub,admcfg,admins,adminnote,admimport,adduser,admlog,admprices,admservers}[t];const S={topup:"home",admin:"adminhub",admcfg:"adminhub",admins:"adminhub",adminnote:"adminhub",admimport:"adminhub",adduser:"adminhub",admlog:"adminhub",admprices:"adminhub",admservers:"adminhub",adminhub:"home"};if(S[t])sub(S[t]);
  if((t==="buy"||t==="topup")&&me.status!=="approved"){gate();return}
  try{await f()}catch(e){view.innerHTML=`<p class="muted"></p>`;view.firstChild.textContent="خطا: "+e.message}}
 async function home(){view.innerHTML=`<p class="muted">در حال بارگذاری…</p>`;let h={configs:[],alerts:[],topups:[],total:0,announcement:""};
@@ -165,9 +183,9 @@ function nameStep(gb,p){setTab("buy");sub("buy");
  view.innerHTML=`<h2>اسم اکانت</h2><p class="muted">پلن ${gb} گیگ به قیمت ${fmt(p.price)} تومان تایید شد. یک اسم برای اکانتت بنویس (مثلا اسم خودت یا دستگاه).</p><label>اسم اکانت</label><input id="lbl" maxlength="30" placeholder="مثلا اسم خودت یا دستگاه"><button class="btn" id="mk">ساخت اکانت</button>`;
  $("#lbl").focus();$("#lbl").onkeydown=e=>{if(e.key==="Enter")$("#mk").click()};
  $("#mk").onclick=async()=>{const lbl=$("#lbl").value.trim();if(!lbl){tg.showAlert("اسم اکانت را وارد کن");return}if(busy)return;busy=true;$("#mk").disabled=true;
-  try{const r=await api("/api/buy",{method:"POST",body:JSON.stringify({gb,label:lbl})});me.balance=r.balance;sub();
+  try{const r=await api("/api/buy",{method:"POST",body:JSON.stringify({gb,label:lbl,price:p.price})});me.balance=r.balance;sub();
    view.innerHTML=`<h2>کانفیگ آماده است ✅</h2><p class="muted">روی هر لینک بزن تا کپی شود، بعد در Outline اضافه‌اش کن.</p>`+linksHtml(r.config.links)}
-  catch(e){if(e.status===402){toast(e.message);go("topup")}else{tg.showAlert(e.message);$("#mk").disabled=false}}busy=false}}
+  catch(e){if(e.status===409){tg.showAlert(e.message);setTimeout(()=>location.reload(),1200)}else if(e.status===402){toast(e.message);go("topup")}else{tg.showAlert(e.message);$("#mk").disabled=false}}busy=false}}
 function cardHtml(raw){raw=(raw||"").replace(/[۰-۹]/g,d=>"۰۱۲۳۴۵۶۷۸۹".indexOf(d));const re=/\d(?:[\d\s-]*\d)?/g,found=(raw.match(re)||[]).sort((a,b)=>b.length-a.length)[0]||"",num=found.replace(/\D/g,"");
  if(num.length<12)return `<pre>${esc(raw)}</pre>`;
  const name=raw.replace(re,"").replace(/[،,\-–|]+/g," ").replace(/\s+/g," ").trim();
@@ -191,8 +209,8 @@ async function configs(){view.innerHTML=`<p class="muted">در حال بارگذ
   <details><summary>لینک‌ها (${c.links.length})</summary>${linksHtml(c.links)}</details>${renew(c)}${addon(c)}</article>`}).join(""):`<p class="muted">هنوز کانفیگی نداری. از تب خرید یکی بگیر.</p>`)}
 function order(kind,v){const[id,gb]=v.split(":").map(Number);const p=kind==="renew"?me.plans.find(x=>x.gb===gb):(me.addons||[]).find(x=>x.gb===gb);if(busy||!p)return;
  tg.showConfirm(kind==="renew"?`تمدید ${me.plan_days} روزه با ${gb} گیگ به قیمت ${fmt(p.price)} تومان؟`:`افزایش ${gb} گیگ به قیمت ${fmt(p.price)} تومان؟`,async ok=>{if(!ok)return;busy=true;
-  try{const r=await api(kind==="renew"?"/api/renew":"/api/addvolume",{method:"POST",body:JSON.stringify({config_id:id,gb})});me.balance=r.balance;toast("انجام شد");configs()}
-  catch(e){if(e.status===402){toast(e.message);go("topup")}else tg.showAlert(e.message)}busy=false})}
+  try{const r=await api(kind==="renew"?"/api/renew":"/api/addvolume",{method:"POST",body:JSON.stringify({config_id:id,gb,price:p.price})});me.balance=r.balance;toast("انجام شد");configs()}
+  catch(e){if(e.status===409){tg.showAlert(e.message);setTimeout(()=>location.reload(),1200)}else if(e.status===402){toast(e.message);go("topup")}else tg.showAlert(e.message)}busy=false})}
 function apps(){view.innerHTML=`<h2>دانلود اپلیکیشن</h2><p class="muted">برای استفاده از لینک‌ها، اپ Outline را نصب کن.</p>`+me.apps.map(p=>`<h3>${esc(p.name)}</h3>`+p.links.map(l=>`<button class="plan" data-open="${esc(l.url)}"><span>${esc(l.label)}</span><b>دانلود</b></button>`).join("")).join("")}
 function support(){view.innerHTML=`<h2>پشتیبانی</h2><p class="muted">برای هر مشکلی مستقیم به ادمین پیام بده.</p>`+(me.support?`<button class="btn" data-support="1">ارتباط با پشتیبانی</button>`:`<p class="muted">پشتیبانی هنوز تنظیم نشده.</p>`)}
 document.addEventListener("input",e=>{if(e.target.id!=="kq")return;const q=e.target.value.trim().toLowerCase();document.querySelectorAll("article.cfg[data-s]").forEach(c=>c.hidden=!!q&&!c.dataset.s.includes(q))});
@@ -202,6 +220,11 @@ document.addEventListener("click",e=>{const t=e.target;let n;
  else if(n=t.closest("[data-user]"))openUser(+n.dataset.user);
  else if(n=t.closest("[data-w]"))wallet(n.dataset.w);
  else if(n=t.closest("[data-imp]"))doImport(n.dataset.imp);
+ else if(n=t.closest("[data-prdel]")){readPrices();pr.plans.splice(+n.dataset.prdel,1);drawPrices()}
+ else if(t.closest("[data-pradd]")){readPrices();pr.plans.push({gb:"",price:""});drawPrices()}
+ else if(t.closest("#prsave"))savePrices();
+ else if(n=t.closest("[data-srv]"))toggleServer(n.dataset.srv);
+ else if(t.closest("#addsrv"))addServer(false);
  else if(n=t.closest("[data-renew]"))order("renew",n.dataset.renew);
  else if(n=t.closest("[data-addon]"))order("addon",n.dataset.addon);
  else if(n=t.closest("[data-as]"))assignKey(n.dataset.as);

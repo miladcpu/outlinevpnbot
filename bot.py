@@ -42,6 +42,7 @@ CARD_INFO = os.environ.get("CARD_INFO", "6037-XXXX-XXXX-XXXX\nبه نام ...")
 HOSTS = [h.strip() for h in os.environ.get("HOSTS", "").split(",") if h.strip()]
 if not HOSTS:
     raise SystemExit("HOSTS خالی است؛ فایل .env را بررسی کن.")
+HOST_IDS: dict = {}  # سرور فعال ← شماره‌ی ثابتش (از جدول servers)
 PRICE_PER_GB = int(os.environ.get("PRICE_PER_GB", "5000"))  # قیمت هر گیگ (تومان)
 PLAN_SIZES = [int(x) for x in os.environ.get("PLAN_SIZES", "20,40,60,80,100").split(",") if x.strip()]
 ADDON_GB = [int(x) for x in os.environ.get("ADDON_SIZES", "10,20,40,60,100").split(",") if x.strip()]
@@ -170,9 +171,24 @@ class Outline:
         )
         return key
 
-    async def get_usage(self) -> dict:
+    async def server_port(self) -> int:
+        info = await self._req("GET", "/server")
+        return int(info["portForNewAccessKeys"])
+
+    async def get_usage_raw(self) -> dict:
+        """مصرف ۳۰ روز اخیر طبق اوتلاین (پنجره‌ی غلتان)."""
         data = await self._req("GET", "/metrics/transfer")
         return {str(k): int(v) for k, v in data["bytesTransferredByUserId"].items()}
+
+    async def get_usage(self) -> dict:
+        """مصرف تجمعی از دفتر خودمان؛ برای کلیدی که دفتر ندارد همان مقدار خام اوتلاین."""
+        raw = await self.get_usage_raw()
+        for r in db.execute("SELECT key_id, used FROM usage_ledger"):
+            raw[r["key_id"]] = r["used"]
+        return raw
+
+    async def set_limit_bytes(self, key_id: str, nbytes: int):
+        await self._req("PUT", f"/access-keys/{key_id}/data-limit", json={"limit": {"bytes": max(1, int(nbytes))}})
 
     async def delete_key(self, key_id: str):
         await self._req("DELETE", f"/access-keys/{key_id}")
@@ -230,13 +246,18 @@ def config_label(r) -> str:
     return base + (f" {lab}" if lab else "")
 
 
-def build_links(access_url: str, label: str) -> list[str]:
+def build_link(access_url: str, label: str, host: str, num=None) -> str:
     base = access_url.split("#")[0]
-    links = []
-    for i, h in enumerate(HOSTS, start=1):
-        name = label if len(HOSTS) == 1 else f"{label} ({i})"
-        links.append(re.sub(r"@[^:/]+:", f"@{h}:", base) + "#" + quote(name))
-    return links
+    name = label if num is None else f"{label} ({num})"
+    return re.sub(r"@[^:/]+:", f"@{host}:", base) + "#" + quote(name)
+
+
+def build_links(access_url: str, label: str) -> list[str]:
+    multi = len(HOSTS) > 1
+    return [
+        build_link(access_url, label, h, HOST_IDS.get(h, i) if multi else None)
+        for i, h in enumerate(HOSTS, start=1)
+    ]
 
 
 # ───────────────────────── ابزارها ─────────────────────────
@@ -972,6 +993,20 @@ async def open_miniapp(m: Message):
     )
 
 
+@router.message(Command("prices"))
+async def prices_cmd(m: Message):
+    if m.from_user.id not in OWNER_IDS:
+        return
+    lines = ["💰 قیمت‌های فعلی", ""] + [f"• {g} گیگ: {fmt(pr)} تومان" for g, pr in PLANS]
+    lines += [
+        "",
+        f"افزایش حجم: هر گیگ {fmt(PRICE_PER_GB)} تومان | حجم‌ها: {', '.join(map(str, ADDON_GB))}",
+        "",
+        "برای تغییر: مینی‌اپ ← پنل مدیریت ← قیمت‌ها",
+    ]
+    await m.answer("\n".join(lines))
+
+
 @router.message(F.text == BTN_APPS)
 async def apps_menu(m: Message):
     rows = [
@@ -1494,10 +1529,12 @@ async def send_link_qrs(bot: Bot, chat_id: int, links: list[str]):
                     caption=f"QR کانفیگ: {html.escape(label)}",
                 )
             )
-        if len(media) == 1:
-            await bot.send_photo(chat_id, media[0].media, caption=media[0].caption)
-        elif media:
-            await bot.send_media_group(chat_id, media)
+        for i in range(0, len(media), 10):
+            part = media[i : i + 10]
+            if len(part) == 1:
+                await bot.send_photo(chat_id, part[0].media, caption=part[0].caption)
+            else:
+                await bot.send_media_group(chat_id, part)
     except Exception:
         logging.exception("send QR failed")
 
@@ -1649,6 +1686,16 @@ for _ddl in (
         pass  # ستون از قبل هست
 db.execute("CREATE TABLE IF NOT EXISTS key_assign(key_id TEXT PRIMARY KEY, admin_id INTEGER)")
 db.execute("CREATE TABLE IF NOT EXISTS usage_snap(key_id TEXT PRIMARY KEY, bytes INTEGER, ts INTEGER)")
+db.execute(
+    "CREATE TABLE IF NOT EXISTS usage_ledger(key_id TEXT PRIMARY KEY, used INTEGER NOT NULL, last_w INTEGER NOT NULL, "
+    "last_ts INTEGER NOT NULL, base INTEGER NOT NULL, start_ts INTEGER NOT NULL)"
+)
+db.execute("CREATE TABLE IF NOT EXISTS usage_log(key_id TEXT, ts INTEGER, delta INTEGER)")
+db.execute("CREATE INDEX IF NOT EXISTS usage_log_idx ON usage_log(key_id, ts)")
+db.execute(
+    "CREATE TABLE IF NOT EXISTS servers(id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT UNIQUE, "
+    "active INTEGER NOT NULL DEFAULT 1, created INTEGER)"
+)
 db.execute(
     "CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, config_id INTEGER, "
     "kind TEXT, gb REAL, price INTEGER, created INTEGER)"
@@ -1904,6 +1951,9 @@ async def api_buy(request: web.Request):
     label = clean_label(str(body.get("label", "")))
     if not label:
         return err("اسم اکانت را وارد کن.")
+    expect = body.get("price")
+    if expect is not None and str(expect) != str(dict(PLANS).get(gb)):
+        return err("قیمت‌ها تغییر کرده؛ لیست را دوباره باز کن.", 409)
     try:
         res = await purchase(request.app["bot"], uid, full_name_of(u), gb, label)
     except InsufficientBalance as e:
@@ -2358,8 +2408,253 @@ async def api_admin_import(request: web.Request):
     return web.json_response({"ok": True, "name": name, "user_id": uid})
 
 
+def load_prices():
+    """قیمت‌ها اگر توی دیتابیس (تنظیمات) ذخیره شده باشند، جای مقدارهای .env را می‌گیرند."""
+    global PLANS, ADDON_GB, PRICE_PER_GB
+    raw = get_setting("prices_json")
+    if not raw:
+        return
+    try:
+        d = json.loads(raw)
+        plans = [(int(g), int(pr)) for g, pr in d["plans"]]
+        addons = [int(x) for x in d["addon_sizes"]]
+        ppg = int(d["addon_price_per_gb"])
+    except Exception:
+        logging.exception("prices_json خراب است؛ مقدارهای .env استفاده می‌شود")
+        return
+    PLANS, ADDON_GB, PRICE_PER_GB = plans, addons, ppg
+
+
+def validate_prices(d: dict):
+    def num(x, lo, hi, what):
+        try:
+            v = int(str(x).translate(DIGITS).replace(",", "").strip())
+        except (TypeError, ValueError):
+            raise ValueError(f"{what} نامعتبر است.")
+        if not lo <= v <= hi:
+            raise ValueError(f"{what} باید بین {lo:,} و {hi:,} باشد.")
+        return v
+
+    plans = []
+    for p in d.get("plans") or []:
+        if not isinstance(p, dict):
+            raise ValueError("پلن نامعتبر است.")
+        plans.append((num(p.get("gb"), 1, 10000, "حجم پلن"), num(p.get("price"), 1000, 100_000_000, "قیمت پلن")))
+    if not 1 <= len(plans) <= 12:
+        raise ValueError("تعداد پلن‌ها باید بین ۱ تا ۱۲ باشد.")
+    if len({g for g, _ in plans}) != len(plans):
+        raise ValueError("حجم پلن‌ها نباید تکراری باشد.")
+    raw = d.get("addons") or []
+    if isinstance(raw, str):
+        raw = [x for x in raw.replace("،", ",").split(",") if x.strip()]
+    addons = sorted({num(x, 1, 10000, "حجم افزایشی") for x in raw})
+    if len(addons) > 10:
+        raise ValueError("حداکثر ۱۰ حجم برای افزایش حجم مجاز است.")
+    return sorted(plans), addons, num(d.get("addon_price_per_gb"), 1, 10_000_000, "قیمت هر گیگ")
+
+
+load_prices()
+HOST_RE = re.compile(r"^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$")
+_srv_tasks: set = set()
+
+
+def load_hosts():
+    """منبع اصلی سرورها جدول servers است؛ بار اول از HOSTS داخل .env ساخته می‌شود."""
+    global HOSTS, HOST_IDS
+    if db.execute("SELECT COUNT(*) AS c FROM servers").fetchone()["c"] == 0:
+        for h in HOSTS:
+            db.execute("INSERT OR IGNORE INTO servers(host, active, created) VALUES(?,1,?)", (h, int(time.time())))
+        db.commit()
+    rows = db.execute("SELECT id, host FROM servers WHERE active=1 ORDER BY id").fetchall()
+    if rows:  # ربات هیچ‌وقت بدون سرور نمی‌ماند
+        HOSTS = [r["host"] for r in rows]
+        HOST_IDS = {r["host"]: r["id"] for r in rows}
+
+
+load_hosts()
+
+
+def server_list() -> list:
+    return [dict(r) for r in db.execute("SELECT id, host, active FROM servers ORDER BY id")]
+
+
+def server_add(host: str):
+    host = host.strip().lower()
+    if not HOST_RE.match(host):
+        raise ValueError("دامنه نامعتبر است.")
+    r = db.execute("SELECT id, active FROM servers WHERE host=?", (host,)).fetchone()
+    if r and r["active"]:
+        raise ValueError("این سرور از قبل فعال است.")
+    if r:
+        db.execute("UPDATE servers SET active=1 WHERE id=?", (r["id"],))
+        sid, kind = r["id"], "enabled"
+    else:
+        cur = db.execute("INSERT INTO servers(host, active, created) VALUES(?,1,?)", (host, int(time.time())))
+        sid, kind = cur.lastrowid, "added"
+    db.commit()
+    load_hosts()
+    return sid, host, kind
+
+
+def server_set_active(sid: int, active: bool):
+    r = db.execute("SELECT id, host, active FROM servers WHERE id=?", (sid,)).fetchone()
+    if not r:
+        raise ValueError("سرور پیدا نشد.")
+    if bool(r["active"]) == active:
+        raise ValueError("وضعیت سرور همین الان همین است.")
+    if not active and db.execute("SELECT COUNT(*) AS c FROM servers WHERE active=1").fetchone()["c"] <= 1:
+        raise ValueError("آخرین سرور فعال را نمی‌شود غیرفعال کرد.")
+    db.execute("UPDATE servers SET active=? WHERE id=?", (1 if active else 0, sid))
+    db.commit()
+    load_hosts()
+    return r["id"], r["host"], ("enabled" if active else "disabled")
+
+
+async def host_check(host: str) -> dict:
+    """بررسی سریع: DNS جواب می‌دهد؟ پورت کلیدهای اوتلاین روی این دامنه باز است؟"""
+    out = {"dns": False, "tcp": None}
+    try:
+        await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(host, None), 5)
+        out["dns"] = True
+        port = await outline.server_port()
+    except Exception:
+        return out
+    try:
+        _, w = await asyncio.wait_for(asyncio.open_connection(host, port), 5)
+        w.close()
+        out["tcp"] = True
+    except Exception:
+        out["tcp"] = False
+    return out
+
+
+async def announce_server(bot: Bot, owner_id: int, kind: str, sid: int, host: str):
+    """به همه‌ی مشتری‌های دارای اکانت فعال خبر می‌دهد (افزودن، فعال‌سازی دوباره یا غیرفعال شدن سرور)."""
+    from aiogram.exceptions import TelegramRetryAfter
+
+    rows = db.execute(
+        "SELECT c.* FROM configs c JOIN users u ON u.id=c.user_id WHERE c.active=1 AND u.status='approved'"
+    ).fetchall()
+    per_user: dict = {}
+    for r in rows:
+        if r["user_id"] not in ADMIN_IDS:
+            per_user.setdefault(r["user_id"], []).append(r)
+    ok = fail = 0
+    for uid, cfgs in per_user.items():
+        if kind == "disabled":
+            text = (
+                f"⚠️ <b>سرور {sid} ({html.escape(host)}) غیرفعال شد.</b>\n"
+                "لینک این سرور از کانفیگ‌هایت حذف شد. از لینک‌های دیگر کانفیگت استفاده کن؛ "
+                "اگر لینک این سرور را داخل Outline داری، می‌توانی پاکش کنی."
+            )
+        else:
+            title = "🆕 سرور جدید اضافه شد" if kind == "added" else "✅ سرور دوباره فعال شد"
+            lines = [
+                f"<b>{title}: {sid} ({html.escape(host)})</b>",
+                "لینک این سرور به همه‌ی کانفیگ‌هایت اضافه شد. کپی کن و داخل Outline اضافه‌اش کن:",
+                "",
+            ]
+            for c in cfgs[:5]:
+                lab = config_label(c)
+                lines += [f"• {html.escape(lab)}", f"<code>{build_link(c['access_url'], lab, host, sid)}</code>", ""]
+            if len(cfgs) > 5:
+                lines.append("بقیه‌ی کانفیگ‌ها را از مینی‌اپ (تب کانفیگ‌ها) ببین.")
+            text = "\n".join(lines)
+        for _ in range(2):
+            try:
+                await bot.send_message(uid, text)
+                ok += 1
+                break
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+            except Exception:
+                fail += 1
+                break
+        else:
+            fail += 1
+        await asyncio.sleep(0.07)
+    try:
+        await bot.send_message(owner_id, f"📣 اطلاع‌رسانی سرور تمام شد.\nموفق: {ok} | ناموفق: {fail}")
+    except Exception:
+        logging.exception("server announce summary failed")
+
+
+def spawn_announce(bot: Bot, owner_id: int, kind: str, sid: int, host: str):
+    t = asyncio.create_task(announce_server(bot, owner_id, kind, sid, host))
+    _srv_tasks.add(t)
+    t.add_done_callback(_srv_tasks.discard)
+
+
+@router.message(Command("servers"))
+async def servers_cmd(m: Message):
+    if m.from_user.id not in OWNER_IDS:
+        return
+    lines = ["🖥 سرورها", ""] + [
+        f"{'🟢' if s['active'] else '🔴'} {s['id']}: {s['host']}" for s in server_list()
+    ]
+    lines += ["", "/addserver دامنه", "/disableserver شماره", "/enableserver شماره", "یا از مینی‌اپ ← پنل مدیریت ← سرورها"]
+    await m.answer("\n".join(lines))
+
+
+@router.message(Command("addserver"))
+async def addserver_cmd(m: Message):
+    if m.from_user.id not in OWNER_IDS:
+        return
+    args = (m.text or "").split()[1:]
+    if not args:
+        await m.answer("استفاده: /addserver ir5.example.com")
+        return
+    host, force = args[0].strip().lower(), "force" in args[1:]
+    if not HOST_RE.match(host):
+        await m.answer("دامنه نامعتبر است.")
+        return
+    if not force:
+        chk = await host_check(host)
+        if not chk["dns"] or chk["tcp"] is False:
+            why = "DNS این دامنه هنوز جواب نمی‌دهد" if not chk["dns"] else "پورت اوتلاین روی این دامنه جواب نمی‌دهد"
+            await m.answer(f"⚠️ {why}. اگر مطمئنی، دوباره بفرست:\n/addserver {host} force")
+            return
+    try:
+        sid, host, kind = server_add(host)
+    except ValueError as e:
+        await m.answer(str(e))
+        return
+    log_admin(m.from_user.id, "server_add", None, None, f"{kind} {sid} {host}")
+    await m.answer(f"✅ سرور {sid} ({host}) فعال شد. اطلاع‌رسانی به مشتری‌ها شروع شد.")
+    spawn_announce(m.bot, m.from_user.id, kind, sid, host)
+
+
+async def _toggle_cmd(m: Message, active: bool):
+    if m.from_user.id not in OWNER_IDS:
+        return
+    args = (m.text or "").split()[1:]
+    if not args or not args[0].isdigit():
+        await m.answer("استفاده: /disableserver شماره   یا   /enableserver شماره (شماره را از /servers ببین)")
+        return
+    try:
+        sid, host, kind = server_set_active(int(args[0]), active)
+    except ValueError as e:
+        await m.answer(str(e))
+        return
+    log_admin(m.from_user.id, "server_toggle", None, None, f"{kind} {sid} {host}")
+    await m.answer(f"سرور {sid} ({host}) {'فعال' if active else 'غیرفعال'} شد. اطلاع‌رسانی به مشتری‌ها شروع شد.")
+    spawn_announce(m.bot, m.from_user.id, kind, sid, host)
+
+
+@router.message(Command("disableserver"))
+async def disableserver_cmd(m: Message):
+    await _toggle_cmd(m, False)
+
+
+@router.message(Command("enableserver"))
+async def enableserver_cmd(m: Message):
+    await _toggle_cmd(m, True)
+
+
 USERNAME_RE = re.compile(r"[a-z0-9_]{3,32}")
 ACTION_FA = {
+    "server_add": "افزودن سرور", "server_toggle": "تغییر وضعیت سرور",
+    "prices": "تغییر قیمت‌ها",
     "import": "وارد کردن اکانت", "volume": "تغییر حجم", "wallet": "تغییر کیف پول",
     "delete_config": "حذف اکانت", "add_user": "افزودن مشتری", "assign_key": "اختصاص کلید",
     "remove_admin": "عزل ادمین", "add_admin": "افزودن ادمین", "broadcast": "ارسال همگانی",
@@ -2479,6 +2774,10 @@ async def _order_api(request: web.Request, kind: str):
         cid, gb = int(body["config_id"]), int(body["gb"])
     except (KeyError, TypeError, ValueError):
         return err("اطلاعات نامعتبر است.")
+    expect = body.get("price")
+    actual = dict(PLANS).get(gb) if kind == "renew" else gb * PRICE_PER_GB
+    if expect is not None and str(expect) != str(actual):
+        return err("قیمت‌ها تغییر کرده؛ لیست را دوباره باز کن.", 409)
     try:
         res = await (renew_config if kind == "renew" else add_volume)(uid, cid, gb)
     except InsufficientBalance as e:
@@ -2495,6 +2794,78 @@ async def api_renew(request: web.Request):
 
 async def api_addvolume(request: web.Request):
     return await _order_api(request, "addon")
+
+
+async def api_admin_prices_get(request: web.Request):
+    if request["tg_user"]["id"] not in OWNER_IDS:
+        return err("فقط ادمین اصلی.", 403)
+    return web.json_response(
+        {"plans": [{"gb": g, "price": pr} for g, pr in PLANS], "addons": ADDON_GB, "addon_price_per_gb": PRICE_PER_GB}
+    )
+
+
+async def api_admin_prices_set(request: web.Request):
+    me = request["tg_user"]["id"]
+    if me not in OWNER_IDS:
+        return err("فقط ادمین اصلی می‌تواند قیمت‌ها را تغییر دهد.", 403)
+    body = await read_json(request)
+    try:
+        plans, addons, ppg = validate_prices(body)
+    except ValueError as e:
+        return err(str(e))
+    set_setting("prices_json", json.dumps({"plans": plans, "addon_sizes": addons, "addon_price_per_gb": ppg}))
+    load_prices()
+    log_admin(me, "prices", None, None, f"plans={plans} addon={ppg}/GB {addons}")
+    return web.json_response({"ok": True})
+
+
+async def api_admin_servers_get(request: web.Request):
+    if request["tg_user"]["id"] not in OWNER_IDS:
+        return err("فقط ادمین اصلی.", 403)
+    return web.json_response({"servers": server_list()})
+
+
+async def api_admin_servers_add(request: web.Request):
+    me = request["tg_user"]["id"]
+    if me not in OWNER_IDS:
+        return err("فقط ادمین اصلی.", 403)
+    body = await read_json(request)
+    host = str(body.get("host", "")).strip().lower()
+    if not HOST_RE.match(host):
+        return err("دامنه نامعتبر است.")
+    if not body.get("force"):
+        chk = await host_check(host)
+        if not chk["dns"]:
+            return err("DNS این دامنه هنوز جواب نمی‌دهد. اگر مطمئنی، ادامه بده.", 409, code="check")
+        if chk["tcp"] is False:
+            return err("پورت اوتلاین روی این دامنه جواب نمی‌دهد (تانل یا فایروال را چک کن). اگر مطمئنی، ادامه بده.", 409, code="check")
+    try:
+        sid, host, kind = server_add(host)
+    except ValueError as e:
+        return err(str(e))
+    log_admin(me, "server_add", None, None, f"{kind} {sid} {host}")
+    if body.get("notify", True):
+        spawn_announce(request.app["bot"], me, kind, sid, host)
+    return web.json_response({"ok": True, "id": sid, "kind": kind})
+
+
+async def api_admin_servers_toggle(request: web.Request):
+    me = request["tg_user"]["id"]
+    if me not in OWNER_IDS:
+        return err("فقط ادمین اصلی.", 403)
+    body = await read_json(request)
+    try:
+        sid, active = int(body["id"]), bool(int(body["active"]))
+    except (KeyError, TypeError, ValueError):
+        return err("اطلاعات نامعتبر است.")
+    try:
+        sid, host, kind = server_set_active(sid, active)
+    except ValueError as e:
+        return err(str(e))
+    log_admin(me, "server_toggle", None, None, f"{kind} {sid} {host}")
+    if body.get("notify", True):
+        spawn_announce(request.app["bot"], me, kind, sid, host)
+    return web.json_response({"ok": True, "kind": kind})
 
 
 async def start_web(bot: Bot):
@@ -2523,6 +2894,11 @@ async def start_web(bot: Bot):
     app.router.add_post("/api/admin/announcement", api_admin_note_set)
     app.router.add_get("/api/admin/unmanaged", api_admin_unmanaged)
     app.router.add_post("/api/admin/import", api_admin_import)
+    app.router.add_get("/api/admin/servers", api_admin_servers_get)
+    app.router.add_post("/api/admin/servers", api_admin_servers_add)
+    app.router.add_post("/api/admin/servers/toggle", api_admin_servers_toggle)
+    app.router.add_get("/api/admin/prices", api_admin_prices_get)
+    app.router.add_post("/api/admin/prices", api_admin_prices_set)
     app.router.add_post("/api/renew", api_renew)
     app.router.add_post("/api/addvolume", api_addvolume)
     app.router.add_post("/api/admin/adduser", api_admin_adduser)
@@ -2700,6 +3076,7 @@ async def send_weekly_backup(bot: Bot):
 
 
 JOBS = {
+    "ledger": lambda bot: ledger_poll(),
     "owner": lambda bot: send_owner_report(bot, datetime.now(_TEHRAN).date()),
     "sub": lambda bot: send_sub_reports(bot, datetime.now(_TEHRAN).date()),
     "usage": run_usage_reports,
@@ -2739,6 +3116,67 @@ async def scheduler_loop(bot: Bot):
         await asyncio.sleep(20)
 
 
+WINDOW = 30 * 86400  # پنجره‌ی مصرف در اوتلاین
+
+
+def ledger_apply(key_id: str, w: int, now: int) -> int:
+    """مصرف تازه‌ی یک کلید (بایت واقعی) را از آخرین بررسی حساب و در دفتر جمع می‌کند.
+    اوتلاین فقط ۳۰ روز اخیر را نگه می‌دارد؛ مصرفی که از پنجره بیرون افتاده از لاگ خودمان جبران می‌شود."""
+    row = db.execute("SELECT * FROM usage_ledger WHERE key_id=?", (key_id,)).fetchone()
+    if row is None:
+        db.execute(
+            "INSERT INTO usage_ledger(key_id, used, last_w, last_ts, base, start_ts) VALUES(?,?,?,?,?,?)",
+            (key_id, w, w, now, w, now),
+        )
+        return 0
+    t1 = row["last_ts"]
+    rolled = db.execute(
+        "SELECT COALESCE(SUM(delta),0) AS s FROM usage_log WHERE key_id=? AND ts>? AND ts<=?",
+        (key_id, t1 - WINDOW, now - WINDOW),
+    ).fetchone()["s"]
+    # مصرفِ قبل از شروع دفتر را یکنواخت در ۳۰ روز قبلش فرض می‌کنیم
+    overlap = max(0, min(now, row["start_ts"] + WINDOW) - max(t1, row["start_ts"]))
+    rolled += int(row["base"] * overlap / WINDOW)
+    new = max(0, w - row["last_w"] + rolled)
+    db.execute("UPDATE usage_ledger SET used=used+?, last_w=?, last_ts=? WHERE key_id=?", (new, w, now, key_id))
+    if new:
+        db.execute("INSERT INTO usage_log(key_id, ts, delta) VALUES(?,?,?)", (key_id, now, new))
+    return new
+
+
+async def ledger_poll():
+    raw = await outline.get_usage_raw()
+    limits = {str(k["id"]): (k.get("dataLimit") or {}).get("bytes") for k in await outline.list_keys()}
+    now = int(time.time())
+    rows = [r for r in db.execute("SELECT key_id, gb FROM configs WHERE active=1").fetchall() if r["key_id"] in limits]
+    for r in rows:
+        ledger_apply(r["key_id"], raw.get(r["key_id"], 0), now)
+    db.execute("DELETE FROM usage_log WHERE ts<?", (now - 35 * 86400,))
+    db.commit()
+    # سقف اوتلاین = مصرف پنجره + باقی‌مانده‌ی واقعی، تا قطع شدن دقیقا سر تموم شدن حجم کل باشد
+    for r in rows:
+        kid = r["key_id"]
+        used = db.execute("SELECT used FROM usage_ledger WHERE key_id=?", (kid,)).fetchone()["used"]
+        allowance = r["gb"] * GIB / TRAFFIC_FACTOR
+        target = int(raw.get(kid, 0) + max(0, allowance - used))
+        cur = limits[kid]
+        if cur is None or abs(target - cur) > max(5_000_000, min(100_000_000, 0.02 * allowance)):
+            try:
+                await outline.set_limit_bytes(kid, target)
+            except Exception:
+                logging.exception("ledger: set limit failed for %s", kid)
+
+
+async def ledger_loop():
+    await asyncio.sleep(30)
+    while True:
+        try:
+            await ledger_poll()
+        except Exception:
+            logging.exception("ledger poll failed")
+        await asyncio.sleep(300)
+
+
 async def main():
     logging.basicConfig(level=logging.INFO)
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
@@ -2750,6 +3188,7 @@ async def main():
         asyncio.create_task(reminder_loop(bot)),
         asyncio.create_task(pending_alert_loop(bot)),
         asyncio.create_task(scheduler_loop(bot)),
+        asyncio.create_task(ledger_loop()),
     ]
     await start_web(bot)
     if WEBAPP_URL:
